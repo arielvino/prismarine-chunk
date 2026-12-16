@@ -4,62 +4,108 @@ const assert = require('assert')
 const { Vec3 } = require('vec3')
 const { pcVersions } = require('./versions')
 
-// On the wire a light array is 2048 plain bytes: the value at section index i
-// (y << 8 | z << 4 | x) is in byte i >> 1, low nibble for even i, high for odd.
-// Light 1 at (0, 0, 0), 9 at (4, 1, 0) and 7 at (5, 1, 0) is therefore
-// 0x01, then 129 zero bytes, then 0x79.
-const expectedBytes = Buffer.alloc(131)
-expectedBytes[0] = 0x01
-expectedBytes[130] = 0x79
-
-function dumpedBlockLight (registry, chunk) {
-  if (!registry.version['>=']('1.14')) return chunk.dump() // before 1.14 light is inside the chunk data
-  const light = chunk.dumpLight()
-  if (Buffer.isBuffer(light)) return light // 1.14 - 1.16
-  return Buffer.concat(light.blockLight.map(section => Buffer.from(section))) // 1.17+
+function sectionLocalIndex (x, y, z) {
+  return ((y & 15) << 8) | (z << 4) | x
 }
 
-function reloaded (registry, Chunk, chunk) {
-  const copy = new Chunk()
-  if (!registry.version['>=']('1.14')) {
-    copy.load(chunk.dump(), chunk.getMask(), true)
-  } else {
-    const light = chunk.dumpLight()
-    if (Buffer.isBuffer(light)) {
-      copy.loadLight(light, chunk.skyLightMask, chunk.blockLightMask)
-    } else {
-      copy.loadParsedLight(light.skyLight, light.blockLight, light.skyLightMask, light.blockLightMask, light.emptySkyLightMask, light.emptyBlockLightMask)
-    }
-  }
-  return copy
+function readNibble (buf, index) {
+  return (index & 1) ? (buf[index >> 1] >> 4) : (buf[index >> 1] & 15)
 }
+
+const pattern = (x, y, z) => ((x * 5) + (z * 7) + (y * 11) + 1) & 15
 
 for (const version of pcVersions) {
+  if (version.startsWith('bedrock')) continue
   const registry = require('prismarine-registry')(version)
-  if (registry.type !== 'pc') continue
-  const Chunk = require('prismarine-chunk')(registry)
+  const ChunkColumn = require('prismarine-chunk')(registry)
+  const sep = registry.supportFeature('lightSentSeparately')
+  const newFmt = registry.supportFeature('newLightingDataFormat')
 
-  describe('light wire format ' + version, () => {
-    function litChunk () {
-      const chunk = new Chunk()
-      chunk.setBlockStateId(new Vec3(0, 0, 0), 1) // gives versions before 1.14 a section to dump
-      chunk.setBlockLight(new Vec3(0, 0, 0), 1)
-      chunk.setBlockLight(new Vec3(4, 1, 0), 9)
-      chunk.setBlockLight(new Vec3(5, 1, 0), 7)
-      return chunk
+  describe('light ' + version, () => {
+    const solid = registry.blocksByName.stone?.defaultState ?? 1
+
+    function fill (column) {
+      for (let x = 0; x < 16; x++) {
+        for (let z = 0; z < 16; z++) {
+          for (let y = 0; y < 16; y++) {
+            const pos = new Vec3(x, y, z)
+            column.setBlockStateId(pos, solid)
+            const v = pattern(x, y, z)
+            column.setBlockLight(pos, v)
+            column.setSkyLight(pos, v)
+          }
+        }
+      }
     }
 
-    it('dumps light as nibble bytes, low nibble first', () => {
-      const bytes = dumpedBlockLight(registry, litChunk())
-      assert.notStrictEqual(bytes.indexOf(expectedBytes), -1, 'light bytes not in wire order')
+    function assertMatches (column) {
+      for (let x = 0; x < 16; x++) {
+        for (let z = 0; z < 16; z++) {
+          for (let y = 0; y < 16; y++) {
+            const v = pattern(x, y, z)
+            assert.strictEqual(column.getBlockLight(new Vec3(x, y, z)), v, `blockLight ${x},${y},${z}`)
+            assert.strictEqual(column.getSkyLight(new Vec3(x, y, z)), v, `skyLight ${x},${y},${z}`)
+          }
+        }
+      }
+    }
+
+    it('block and sky light survive a wire serialization round-trip', () => {
+      const column = new ChunkColumn()
+      fill(column)
+      assertMatches(column)
+
+      const column2 = new ChunkColumn()
+      if (newFmt) {
+        const d = column.dumpLight()
+        column2.loadParsedLight(d.skyLight, d.blockLight, d.skyLightMask, d.blockLightMask, d.emptySkyLightMask, d.emptyBlockLightMask)
+      } else if (sep) {
+        const d = column.dumpLight()
+        column2.loadLight(d, column.skyLightMask, column.blockLightMask, column.emptySkyLightMask ?? 0, column.emptyBlockLightMask ?? 0)
+      } else {
+        const buf = column.dump()
+        column2.load(buf, column.getMask(), true)
+      }
+      assertMatches(column2)
     })
 
-    it('loads the light it dumps at the same positions', () => {
-      const copy = reloaded(registry, Chunk, litChunk())
-      assert.strictEqual(copy.getBlockLight(new Vec3(0, 0, 0)), 1)
-      assert.strictEqual(copy.getBlockLight(new Vec3(4, 1, 0)), 9)
-      assert.strictEqual(copy.getBlockLight(new Vec3(5, 1, 0)), 7)
-      assert.strictEqual(copy.getBlockLight(new Vec3(10, 1, 0)), 0)
-    })
+    if (sep) {
+      it('dumped light bytes are in real Minecraft nibble order', () => {
+        const column = new ChunkColumn()
+        fill(column)
+
+        let skyBytes, blockBytes
+        if (newFmt) {
+          const d = column.dumpLight()
+          skyBytes = Buffer.from(d.skyLight[0])
+          blockBytes = Buffer.from(d.blockLight[0])
+        } else {
+          const d = column.dumpLight()
+          let off = 0
+          const readSec = () => {
+            let shift = 0
+            let value = 0
+            let b
+            do { b = d[off++]; value |= (b & 0x7f) << shift; shift += 7 } while (b & 0x80)
+            const sec = d.subarray(off, off + value)
+            off += value
+            return sec
+          }
+          skyBytes = readSec()
+          blockBytes = readSec()
+        }
+
+        for (let x = 0; x < 16; x++) {
+          for (let z = 0; z < 16; z++) {
+            for (let y = 0; y < 16; y++) {
+              const idx = sectionLocalIndex(x, y, z)
+              const v = pattern(x, y, z)
+              assert.strictEqual(readNibble(blockBytes, idx), v, `block nibble ${x},${y},${z}`)
+              assert.strictEqual(readNibble(skyBytes, idx), v, `sky nibble ${x},${y},${z}`)
+            }
+          }
+        }
+      })
+    }
   })
 }
