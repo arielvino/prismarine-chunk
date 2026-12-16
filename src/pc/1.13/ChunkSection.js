@@ -184,11 +184,11 @@ class ChunkSection {
     this.data.writeBuffer(smartBuffer)
 
     // write block light data
-    this.blockLight.writeNibbleBuffer(smartBuffer)
+    this.blockLight.writeLightBuffer(smartBuffer)
 
     if (this.skyLight !== null) {
       // write sky light data
-      this.skyLight.writeNibbleBuffer(smartBuffer)
+      this.skyLight.writeLightBuffer(smartBuffer)
     }
   }
 }
